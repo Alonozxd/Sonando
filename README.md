@@ -98,7 +98,7 @@ Si haces una mejora, puedes proponerla con un Pull Request o contar tu idea en [
 
 ## Hecho con ayuda de inteligencia artificial
 
-Este proyecto lo desarrollé con ayuda de inteligencia artificial (Claude, de Anthropic). Yo decidí qué hacer y cómo debía verse y funcionar la app. La IA me ayudó a escribir y ordenar el código y a resolver los errores que no podía arreglar por mi cuenta.
+Este proyecto lo desarrollé con ayuda de inteligencia artificial (Claude, de Anthropic). Yo decidí qué hacer y cómo debía verse y funcionar la app. La IA me ayudó a ordenar el código y a resolver los errores que no podía arreglar por mi cuenta.
 
 El código está comentado en español y ordenado por secciones, para que cualquiera que esté aprendiendo pueda entender cómo funciona.
 

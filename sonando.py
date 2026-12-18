@@ -1,58 +1,73 @@
-#Imports
+import asyncio
+import copy
+import ctypes
+import ctypes.wintypes as wintypes
+import html
+import io
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime, timezone
 
-import asyncio #permite esperar las respuestas de windows
-import threading #permite hacer dos cosas a la vez
-import ctypes #Deja usar funciondes de windows
-import ctypes.wintypes as wintypes #tipos de datos de windows
-import io #Convierte bytes de la cartula en algo que Pillow puede puede abrir como imagen
-import os #maneja rutas y carpetas , arma la ruta del archivo de configuracion
-import json #Guarda y lee el atajo configurado en el archivo jason
-import queue #Una fila de mensajes entre hilos
-import subprocess #Ejecuta comandos de Windows , se usa para cerrar la app de musica con taskkill
-import time #Mide el tiempo para que avance la barra de progreso
-import re #Busca el codigo del album o playlist dentro del link
-import html #Limpia los textos que vienen de paginas web
-import urllib.request #Se conecta a internet para pedir el nombre y la caratula de un album
-import urllib.parse #Arma las direcciones de esas consultas
-import tkinter as tk #Crea la ventana
-import tkinter.font as tkfont #Mide cuanto ocupa un texto cortado
-from datetime import datetime, timezone #Calcula en que segundo va la cancion
-
-import pystray #Icono junto al reloj de windows
-from PIL import Image, ImageTk, ImageDraw, ImageOps #Caratulas, bordes redondeados y logo
-from pycaw.pycaw import AudioUtilities #Volumen de cada aplicacion
-
+import comtypes
+import comtypes.client
+import pystray
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+from pycaw.pycaw import AudioUtilities
+from winsdk.windows.media import MediaPlaybackAutoRepeatMode as Repetir
 from winsdk.windows.media.control import (
     GlobalSystemMediaTransportControlsSessionManager as MediaManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Estado,
-) #Sesion multimedia de windows: que esta sonando y como controlarlo
-from winsdk.windows.storage.streams import Buffer, DataReader, InputStreamOptions #Lee la caratula
+)
+from winsdk.windows.storage.streams import Buffer, DataReader, InputStreamOptions
 
 
-#Variables glovales
-
-#--- Archivos y configuracion
-CARPETA_DATOS = os.path.join(os.environ.get("APPDATA", "."), "Sonando")
-CARPETA_ANTIGUA = os.path.join(os.environ.get("APPDATA", "."), "SpotifyWidget")
-RUTA_CONFIG = os.path.join(CARPETA_DATOS, "config.json")
-CARPETA_PORTADAS = os.path.join(CARPETA_DATOS, "portadas")
-CONFIG_DEFECTO = {"mods": 0x0002 | 0x0001, "vk": 0x53, "texto": "Ctrl + Alt + S",
-                  "albumes": [], "avisos": True}
-
-#--- Atajos de teclado (0x0002 = Ctrl, 0x0001 = Alt, 0x41 = A, 0x44 = D)
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
+SPI_GETWORKAREA = 0x0030
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
 MOD_NOREPEAT = 0x4000
+VK_A, VK_D, VK_S = 0x41, 0x44, 0x53
+
+VERSION = "1.0"
+REPO_GITHUB = "Alonozxd/Sonando"
+URL_ULTIMA_VERSION = f"https://api.github.com/repos/{REPO_GITHUB}/releases/latest"
+URL_DESCARGAS = f"https://github.com/{REPO_GITHUB}/releases/latest"
+REVISAR_CADA_MS = 6 * 60 * 60 * 1000
+
+CARPETA_APPDATA = os.environ.get("APPDATA", ".")
+CARPETA_DATOS = os.path.join(CARPETA_APPDATA, "Sonando")
+CARPETA_ANTIGUA = os.path.join(CARPETA_APPDATA, "SpotifyWidget")
+RUTA_CONFIG = os.path.join(CARPETA_DATOS, "config.json")
+CARPETA_PORTADAS = os.path.join(CARPETA_DATOS, "portadas")
+CONFIG_DEFECTO = {"mods": MOD_CONTROL | MOD_ALT, "vk": VK_S, "texto": "Ctrl + Alt + S",
+                  "albumes": [], "avisos": True}
+
+ID_ATAJO_PRINCIPAL = 1
 ATAJOS_FIJOS = {
-    2: (0x0002 | 0x0001, 0x41, "prev"),
-    3: (0x0002 | 0x0001, 0x44, "next"),
+    2: (MOD_CONTROL | MOD_ALT, VK_A, "prev"),
+    3: (MOD_CONTROL | MOD_ALT, VK_D, "next"),
 }
 MODIFICADORES = {"Control_L", "Control_R", "Alt_L", "Alt_R", "Shift_L", "Shift_R",
                  "Win_L", "Win_R", "Meta_L", "Meta_R"}
+MODIFICADORES_TK = ((0x4, MOD_CONTROL, "Ctrl"), (0x20000, MOD_ALT, "Alt"), (0x1, MOD_SHIFT, "Shift"))
 
-#--- Apps de musica: nombre que se muestra segun el identificador que entrega windows
 NOMBRES_APPS = [("spotify", "Spotify"), ("applemusic", "Apple Music"), ("msedge", "Edge"),
                 ("chrome", "Chrome"), ("308046b0af4a39cb", "Firefox"), ("firefox", "Firefox"),
                 ("opera", "Opera"), ("brave", "Brave"), ("vivaldi", "Vivaldi"), ("vlc", "VLC"),
@@ -65,7 +80,6 @@ IDS_NAVEGADORES = ("chrome", "msedge", "308046b0af4a39cb", "firefox", "opera", "
 NAVEGADORES = {"chrome.exe", "msedge.exe", "firefox.exe", "opera.exe", "brave.exe", "vivaldi.exe"}
 ALIAS_PROCESOS = {"308046b0af4a39cb": "firefox"}
 
-#--- Tamaños y posiciones del widget normal
 ANCHO, ALTO = 390, 162
 TAM_PORTADA = 96
 MARGEN = (ALTO - TAM_PORTADA) // 2
@@ -84,19 +98,31 @@ BARRA_X2 = ANCHO - 46
 CENTRO = TEXTO_X + (ANCHO - 20 - TEXTO_X) / 2
 PASO = 50
 SEPARACION_BORDE = 12
+ECUALIZADOR_X = TEXTO_X + 1
+APP_X = TEXTO_X + 18
+DESLIZ_WIDGET = 24
+DESLIZ_VENTANA = 16
 
-#--- Tamaño del aviso de cancion nueva
-AVISO_ANCHO, AVISO_ALTO = 270, 64
-TAM_AVISO = 44
+AVISO_ANCHO, AVISO_ALTO = 370, 84
+TAM_AVISO = 62
 
-#--- Colores
 TRANSPARENTE = "#010101"
 FONDO_BASE = "#181818"
 FONDO_HOVER = "#2a2a2a"
 VERDE = "#1DB954"
 GRIS = "#888888"
+GRIS_OSCURO = "#555555"
+GRIS_BOTON = "#777"
+TEXTO_SECUNDARIO = "#b3b3b3"
+TEXTO_CLARO = "#c8c8c8"
+MORADO = "#7F77DD"
 
-#--- Panel de albumes y playlists
+FUENTE = "Segoe UI"
+FUENTE_SIMBOLOS = "Segoe UI Symbol"
+
+SIGUIENTE_REPETIR = {Repetir.NONE: Repetir.LIST, Repetir.LIST: Repetir.TRACK,
+                     Repetir.TRACK: Repetir.NONE}
+
 TAM_MINI = 38
 PANEL_CAB = 36
 PANEL_FILA = 50
@@ -106,7 +132,6 @@ TEXTO_GUIA = "Pega un link de Spotify o YouTube Music…"
 NOMBRE_SERVICIO = {"spotify": "Spotify", "youtube": "YouTube Music"}
 COLOR_SERVICIO = {"spotify": "#1DB954", "youtube": "#FF4E45"}
 
-#--- Estado del programa (estas cambian mientras funciona)
 loop = asyncio.new_event_loop()
 eventos = queue.Queue()
 manager = None
@@ -121,22 +146,21 @@ hay_musica = False
 pendiente = None
 ticks = 0
 
-#--- Estado del volumen
 arrastrando_volumen = False
 silenciado = False
 volumen_actual = 0.0
 ultimo_volumen = None
 cursor_en_barra = False
 
-#--- Estado de lo que se muestra
 ultima_portada = 0
 ultimo_texto = None
 ultima_app = None
 aleatorio_soportado = False
 ultimo_aleatorio = None
 color_aleatorio = GRIS
+ultimo_repetir = None
+color_repetir = GRIS
 
-#--- Estado de la barra de progreso
 prog_base = 0.0
 prog_momento = 0.0
 prog_duracion = 0.0
@@ -144,13 +168,14 @@ prog_sonando = False
 prog_salta = False
 ultimo_progreso = None
 
-#--- Estado del titulo que se desplaza
+fase_ecualizador = 0.0
+globo_turno = 0
+
 marq_x = 0
 marq_dir = -1
 marq_pausa = 0
 marq_largo = 0
 
-#--- Estado del aviso, el panel y las imagenes guardadas
 aviso = None
 aviso_turno = 0
 panel = None
@@ -161,19 +186,30 @@ fotos_albumes = {}
 mascaras = {}
 revisados = {}
 uia = None
+nueva_version = None
 
-
-#Funciones
-
-#--- Hilo de fondo: ejecuta las tareas de windows sin congelar la ventana
 
 def ejecutar(coro):
     return asyncio.run_coroutine_threadsafe(coro, loop)
 
 
-#--- Sesion multimedia: que app suena y que cancion es
+def limitar(valor, minimo=0.0, maximo=1.0):
+    return max(minimo, min(maximo, valor))
 
-#Devuelve un nombre facil de leer para la app (por ejemplo "Spotify" o "Chrome")
+
+def normalizar(texto):
+    return " ".join(re.sub(r"[^\w]+", " ", (texto or "").lower()).split())
+
+
+def formato_tiempo(segundos):
+    minutos, segundos = divmod(int(segundos), 60)
+    return f"{minutos}:{segundos:02d}"
+
+
+def estado_item(condicion=True):
+    return "normal" if condicion else "hidden"
+
+
 def nombre_amigable(id_app):
     clave = id_app.lower()
     for parte, nombre in NOMBRES_APPS:
@@ -185,12 +221,9 @@ def nombre_amigable(id_app):
     return base.split(".")[-1].split("_")[0] or "App"
 
 
-#Conecta con UI Automation de windows (sirve para leer los nombres de las pestañas del navegador)
 def obtener_uia():
     global uia
     if uia is None:
-        import comtypes
-        import comtypes.client
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         except OSError:
@@ -201,8 +234,6 @@ def obtener_uia():
     return uia
 
 
-#Devuelve los nombres de todas las pestañas abiertas en los navegadores
-#(recorre solo la barra del navegador, sin entrar al contenido de las paginas)
 def nombres_pestanas():
     automatizacion = obtener_uia()
     recorredor = automatizacion.ControlViewWalker
@@ -229,13 +260,6 @@ def nombres_pestanas():
     return nombres
 
 
-#Deja solo letras y numeros en minuscula, para comparar textos aunque cambien simbolos o espacios
-def normalizar(texto):
-    return " ".join(re.sub(r"[^\w]+", " ", (texto or "").lower()).split())
-
-
-#Decide con los nombres de las pestañas si lo que suena es de YouTube Music (True),
-#de YouTube normal (False) o si no se puede saber (None)
 def segun_pestanas(titulo):
     try:
         nombres = [normalizar(n) for n in nombres_pestanas()]
@@ -249,80 +273,11 @@ def segun_pestanas(titulo):
         return False
     hay_music = any("youtube music" in n for n in nombres)
     hay_youtube = any("youtube" in n and "youtube music" not in n for n in nombres)
-    if hay_music and not hay_youtube:
-        return True
-    if hay_youtube and not hay_music:
-        return False
+    if hay_music != hay_youtube:
+        return hay_music
     return None
 
 
-#Revisa si la caratula es cuadrada (las portadas de musica suelen serlo; las de video no)
-async def caratula_cuadrada(info):
-    datos = await leer_portada(info)
-    if not datos:
-        return None
-    ancho, alto = Image.open(io.BytesIO(datos)).size
-    return abs(ancho / alto - 1) < 0.15
-
-
-#Lo que suena en un navegador cuenta como musica si:
-#1) trae album, o 2) su pestaña es de YouTube Music, o 3) no hay pestaña clara pero la caratula es cuadrada
-#Si la respuesta es "no", se vuelve a revisar unas veces (la pestaña tarda un poco en cambiar de nombre)
-async def es_musica(s):
-    id_app = s.source_app_user_model_id
-    if not any(n in id_app.lower() for n in IDS_NAVEGADORES):
-        return True
-    try:
-        info = await s.try_get_media_properties_async()
-        if info.album_title:
-            return True
-        clave = (id_app, info.title, info.artist)
-        resultado, momento, intentos = revisados.get(clave, (None, 0, 0))
-        if resultado or (intentos >= 5) or (time.monotonic() - momento < 2):
-            return bool(resultado)
-        decision = segun_pestanas(info.title)
-        if decision is None:
-            decision = await caratula_cuadrada(info)
-        if len(revisados) > 200:
-            revisados.clear()
-        revisados[clave] = (bool(decision), time.monotonic(), intentos + 1)
-        return bool(decision)
-    except Exception:
-        return False
-
-
-#Elige la app a seguir: la que esta sonando, y si ninguna suena, la ultima que se uso
-async def obtener_sesion():
-    global manager, app_actual
-    if manager is None:
-        manager = await MediaManager.request_async()
-    sesiones = [s for s in manager.get_sessions() if await es_musica(s)]
-    if not sesiones:
-        app_actual = ""
-        return None
-    sonando = [s for s in sesiones if s.get_playback_info().playback_status == Estado.PLAYING]
-    ids_sonando = {s.source_app_user_model_id for s in sonando}
-    anterior = next((s for s in sesiones if s.source_app_user_model_id == app_actual), None)
-    if anterior is not None and (app_actual in ids_sonando or not sonando):
-        elegida = anterior
-    elif sonando:
-        actual = manager.get_current_session()
-        if actual is not None and actual.source_app_user_model_id in ids_sonando:
-            elegida = actual
-        else:
-            elegida = sonando[0]
-    else:
-        actual = manager.get_current_session()
-        ids = {s.source_app_user_model_id for s in sesiones}
-        if actual is not None and actual.source_app_user_model_id in ids:
-            elegida = actual
-        else:
-            elegida = sesiones[0]
-    app_actual = elegida.source_app_user_model_id
-    return elegida
-
-
-#Lee los bytes de la caratula que entrega windows
 async def leer_portada(info):
     if info.thumbnail is None:
         return None
@@ -335,7 +290,65 @@ async def leer_portada(info):
     return bytes(datos)
 
 
-#Calcula en que segundo va la cancion y cuanto dura (0 si la app no lo informa)
+async def caratula_cuadrada(info):
+    datos = await leer_portada(info)
+    if not datos:
+        return None
+    ancho, alto = Image.open(io.BytesIO(datos)).size
+    return abs(ancho / alto - 1) < 0.15
+
+
+async def es_musica(s):
+    id_app = s.source_app_user_model_id
+    if not any(n in id_app.lower() for n in IDS_NAVEGADORES):
+        return True
+    try:
+        info = await s.try_get_media_properties_async()
+        if info.album_title:
+            return True
+        clave = (id_app, info.title, info.artist)
+        ahora = time.monotonic()
+        resultado, momento, intentos = revisados.get(clave, (None, 0, 0))
+        if resultado or intentos >= 5 or ahora - momento < 2:
+            return bool(resultado)
+        decision = segun_pestanas(info.title)
+        if decision is None:
+            decision = await caratula_cuadrada(info)
+        if len(revisados) > 200:
+            revisados.clear()
+        revisados[clave] = (bool(decision), ahora, intentos + 1)
+        return bool(decision)
+    except Exception:
+        return False
+
+
+async def obtener_sesion():
+    global manager, app_actual
+    if manager is None:
+        manager = await MediaManager.request_async()
+    todas = list(manager.get_sessions())
+    es_cada_una = await asyncio.gather(*(es_musica(s) for s in todas))
+    sesiones = [s for s, si in zip(todas, es_cada_una) if si]
+    if not sesiones:
+        app_actual = ""
+        return None
+    sonando = [s for s in sesiones if s.get_playback_info().playback_status == Estado.PLAYING]
+    ids_sonando = {s.source_app_user_model_id for s in sonando}
+    anterior = next((s for s in sesiones if s.source_app_user_model_id == app_actual), None)
+    if anterior is not None and (app_actual in ids_sonando or not sonando):
+        elegida = anterior
+    else:
+        candidatas = sonando or sesiones
+        ids = {s.source_app_user_model_id for s in candidatas}
+        actual = manager.get_current_session()
+        if actual is not None and actual.source_app_user_model_id in ids:
+            elegida = actual
+        else:
+            elegida = candidatas[0]
+    app_actual = elegida.source_app_user_model_id
+    return elegida
+
+
 def posicion_y_duracion(s, estado=None):
     try:
         linea = s.get_timeline_properties()
@@ -347,19 +360,17 @@ def posicion_y_duracion(s, estado=None):
         if estado.playback_status == Estado.PLAYING:
             try:
                 actualizado = linea.last_updated_time
+                ahora = datetime.now(timezone.utc)
                 if actualizado.tzinfo is None:
-                    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
-                else:
-                    ahora = datetime.now(timezone.utc)
+                    ahora = ahora.replace(tzinfo=None)
                 posicion += (ahora - actualizado).total_seconds()
             except Exception:
                 pass
-        return max(0.0, min(posicion, duracion)), duracion
+        return limitar(posicion, 0.0, duracion), duracion
     except Exception:
         return 0.0, 0.0
 
 
-#Junta todo lo que se muestra de la cancion actual
 async def leer_cancion():
     global ultima_clave, lecturas_portada
     s = await obtener_sesion()
@@ -389,6 +400,8 @@ async def leer_cancion():
         "portada": portada,
         "aleatorio": bool(estado.is_shuffle_active),
         "soporta_aleatorio": bool(estado.controls.is_shuffle_enabled),
+        "repetir": estado.auto_repeat_mode or Repetir.NONE,
+        "soporta_repetir": bool(estado.controls.is_repeat_enabled),
         "posicion": posicion,
         "duracion": duracion,
         "soporta_saltar": bool(estado.controls.is_playback_position_enabled),
@@ -396,7 +409,6 @@ async def leer_cancion():
     }
 
 
-#Botones de reproduccion: play/pausa, siguiente, anterior y aleatorio
 async def accion(nombre):
     s = await obtener_sesion()
     if s is None:
@@ -414,36 +426,35 @@ async def accion(nombre):
     elif nombre == "aleatorio":
         activo = bool(s.get_playback_info().is_shuffle_active)
         await s.try_change_shuffle_active_async(not activo)
+    elif nombre == "repetir":
+        modo = s.get_playback_info().auto_repeat_mode or Repetir.NONE
+        await s.try_change_auto_repeat_mode_async(SIGUIENTE_REPETIR.get(modo, Repetir.NONE))
 
 
-#Salta a un segundo de la cancion (windows lo pide en unidades de 100 nanosegundos)
 async def saltar_a(segundos):
     s = await obtener_sesion()
     if s is not None:
         await s.try_change_playback_position_async(int(segundos * 10_000_000))
 
 
-#--- Volumen de la app que esta sonando
-
-#Busca en el mezclador de windows los sonidos que pertenecen a la app actual
 def refrescar_sesiones_audio():
     global sesiones_audio
     clave = app_actual.lower()
     for codigo, proceso in ALIAS_PROCESOS.items():
         if codigo in clave:
             clave += " " + proceso
+    encontradas = []
     try:
-        sesiones_audio = []
         for s in AudioUtilities.GetAllSessions():
             if s.Process:
                 nombre = s.Process.name().lower().removesuffix(".exe")
                 if len(nombre) >= 3 and nombre in clave:
-                    sesiones_audio.append(s)
+                    encontradas.append(s)
     except Exception:
-        sesiones_audio = []
+        encontradas = []
+    sesiones_audio = encontradas
 
 
-#Devuelve (volumen, silenciado) de la app actual
 def leer_audio():
     for s in sesiones_audio:
         try:
@@ -454,7 +465,6 @@ def leer_audio():
     return None, False
 
 
-#Cambia el volumen y/o el silencio de la app actual
 def poner_audio(volumen=None, mute=None):
     for s in sesiones_audio:
         try:
@@ -467,7 +477,6 @@ def poner_audio(volumen=None, mute=None):
             pass
 
 
-#Vuelve a leer el volumen de la app y lo dibuja
 def refrescar_audio():
     global silenciado
     refrescar_sesiones_audio()
@@ -476,15 +485,13 @@ def refrescar_audio():
         dibujar_volumen(volumen)
 
 
-#--- Configuracion guardada en config.json
-
 def cargar_config():
     if not os.path.exists(CARPETA_DATOS) and os.path.exists(CARPETA_ANTIGUA):
         try:
             os.rename(CARPETA_ANTIGUA, CARPETA_DATOS)
         except Exception:
             pass
-    datos = json.loads(json.dumps(CONFIG_DEFECTO))
+    datos = copy.deepcopy(CONFIG_DEFECTO)
     try:
         with open(RUTA_CONFIG, encoding="utf-8") as f:
             datos.update(json.load(f))
@@ -499,16 +506,32 @@ def guardar_config():
         json.dump(config, f)
 
 
-#--- Ayudas de dibujo
-
-#Esquina inferior izquierda, justo encima de la barra de tareas
-def posicion_esquina(alto=ALTO):
+def area_trabajo():
     area = RECT()
-    user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(area), 0)
+    user32.SystemParametersInfoW(SPI_GETWORKAREA, 0, ctypes.byref(area), 0)
+    return area
+
+
+def posicion_esquina(alto=ALTO):
+    area = area_trabajo()
     return area.left + SEPARACION_BORDE, area.bottom - alto - SEPARACION_BORDE
 
 
-#Puntos de un rectangulo con esquinas redondeadas
+def posicion_arriba():
+    area = area_trabajo()
+    return area.left + SEPARACION_BORDE, area.top + SEPARACION_BORDE
+
+
+def ventana_flotante(ventana, ancho, alto):
+    ventana.overrideredirect(True)
+    ventana.attributes("-topmost", True)
+    ventana.attributes("-transparentcolor", TRANSPARENTE)
+    ventana.configure(bg=TRANSPARENTE)
+    lienzo = tk.Canvas(ventana, width=ancho, height=alto, bg=TRANSPARENTE, highlightthickness=0)
+    lienzo.pack()
+    return lienzo
+
+
 def puntos_redondeados(x1, y1, x2, y2, r):
     return [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
             x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
@@ -520,7 +543,6 @@ def rect_redondeado(x1, y1, x2, y2, r, lienzo=None, **kw):
                                              smooth=True, **kw)
 
 
-#Circulo con bordes suaves (se dibuja 4 veces mas grande y se achica)
 def circulo_suave(diametro, color):
     grande = diametro * 4
     img = Image.new("RGBA", (grande, grande), (0, 0, 0, 0))
@@ -528,7 +550,6 @@ def circulo_suave(diametro, color):
     return ImageTk.PhotoImage(img.resize((diametro, diametro), Image.LANCZOS))
 
 
-#Mascara para redondear imagenes (se guarda para no calcularla de nuevo)
 def mascara(tam, radio):
     if (tam, radio) not in mascaras:
         grande = Image.new("L", (tam * 4, tam * 4), 0)
@@ -538,14 +559,12 @@ def mascara(tam, radio):
     return mascaras[(tam, radio)]
 
 
-#Recorta una imagen cuadrada y le redondea las esquinas
 def redondear(img, tam, radio):
     img = ImageOps.fit(img.convert("RGB"), (tam, tam)).convert("RGBA")
     img.putalpha(mascara(tam, radio))
     return img
 
 
-#Corta un texto con "…" si no cabe en el ancho
 def recortar(texto, fuente, ancho):
     if fuente.measure(texto) <= ancho:
         return texto
@@ -554,45 +573,12 @@ def recortar(texto, fuente, ancho):
     return texto + "…"
 
 
-#Color de fondo: el color promedio de la caratula, oscurecido
 def color_fondo(img):
     r, g, b = img.convert("RGB").resize((1, 1)).getpixel((0, 0))
     r, g, b = (max(14, int(c * 0.35)) for c in (r, g, b))
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
-#Convierte segundos a texto "3:45"
-def formato_tiempo(segundos):
-    segundos = int(segundos)
-    return f"{segundos // 60}:{segundos % 60:02d}"
-
-
-def cursor_mano(item):
-    canvas.tag_bind(item, "<Enter>", lambda e: canvas.config(cursor="hand2"), add="+")
-    canvas.tag_bind(item, "<Leave>", lambda e: canvas.config(cursor=""), add="+")
-
-
-#Cambia el color de un item al pasar el mouse encima
-def efecto_hover(item, normal, encima):
-    canvas.tag_bind(item, "<Enter>", lambda e: canvas.itemconfig(item, fill=encima))
-    canvas.tag_bind(item, "<Leave>", lambda e: canvas.itemconfig(item, fill=normal))
-    cursor_mano(item)
-
-
-#Crea un boton de texto (⏮, ⏭, etc.)
-def boton(x, y, texto, comando, tam=13, color="white"):
-    item = canvas.create_text(x, y, text=texto, fill=color, font=("Segoe UI Symbol", tam))
-    canvas.tag_bind(item, "<Button-1>", lambda e: comando())
-    efecto_hover(item, color, VERDE)
-    return item
-
-
-#Cambia el boton de play a verde o blanco
-def hover_play(encima):
-    canvas.itemconfig(circulo, image=circulo_verde if encima else circulo_blanco)
-
-
-#Dibuja el logo (vinilo morado con barras). En tamaños chicos se simplifica
 def dibujar_logo(tam, chico=None):
     k = tam * 8 / 110
     chico = tam <= 40 if chico is None else chico
@@ -615,13 +601,82 @@ def dibujar_logo(tam, chico=None):
     return img.resize((tam, tam), Image.LANCZOS)
 
 
-#--- Estado de un item: visible u oculto
+def hacer_clicable(item, al_click, entrar=None, salir=None, lienzo=None):
+    lienzo = lienzo or canvas
 
-def estado_item(condicion=True):
-    return "normal" if condicion else "hidden"
+    def al_entrar(e):
+        lienzo.config(cursor="hand2")
+        if entrar:
+            entrar()
+
+    def al_salir(e):
+        lienzo.config(cursor="")
+        if salir:
+            salir()
+
+    lienzo.tag_bind(item, "<Button-1>", lambda e: al_click())
+    lienzo.tag_bind(item, "<Enter>", al_entrar)
+    lienzo.tag_bind(item, "<Leave>", al_salir)
 
 
-#--- Volumen: dibujo y mouse
+def clicable_con_color(item, al_click, normal, encima, lienzo=None):
+    lienzo = lienzo or canvas
+    hacer_clicable(item, al_click,
+                   entrar=lambda: lienzo.itemconfig(item, fill=encima),
+                   salir=lambda: lienzo.itemconfig(item, fill=normal),
+                   lienzo=lienzo)
+
+
+def boton(x, y, texto, comando, tam=13, color="white"):
+    item = canvas.create_text(x, y, text=texto, fill=color, font=(FUENTE_SIMBOLOS, tam))
+    clicable_con_color(item, comando, color, VERDE)
+    return item
+
+
+def hover_play(encima):
+    canvas.itemconfig(circulo, image=circulo_verde if encima else circulo_blanco)
+
+
+def mostrar_globo(x, y, texto):
+    global globo_turno
+    globo_turno += 1
+    ancho = fuente_globo.measure(texto) + 12
+    x = limitar(x, ancho / 2 + 4, ANCHO - ancho / 2 - 4)
+    canvas.coords(globo_fondo, *puntos_redondeados(x - ancho / 2, y - 18, x + ancho / 2, y - 2, 6))
+    canvas.coords(globo_texto, x, y - 10)
+    canvas.itemconfig(globo_texto, text=texto)
+    canvas.itemconfig("globo", state="normal")
+    canvas.tag_raise("globo")
+
+
+def ocultar_globo():
+    canvas.itemconfig("globo", state="hidden")
+
+
+def globo_temporal(x, y, texto, ms=1200):
+    mostrar_globo(x, y, texto)
+    turno = globo_turno
+    root.after(ms, lambda: ocultar_globo() if turno == globo_turno else None)
+
+
+def animar_ecualizador():
+    global fase_ecualizador
+    if visible:
+        if hay_musica:
+            canvas.itemconfig("ecualizador", state="normal")
+            fase_ecualizador += 0.35 if prog_sonando else 0
+            base = APP_Y + 5
+            for i, barra in enumerate(barras_ecualizador):
+                if prog_sonando:
+                    alto = 4 + 7 * abs(math.sin(fase_ecualizador * (1 + i * 0.37) + i * 1.3))
+                else:
+                    alto = 3
+                x = ECUALIZADOR_X + i * 5
+                canvas.coords(barra, x, base - alto, x + 3, base)
+        else:
+            canvas.itemconfig("ecualizador", state="hidden")
+    root.after(80, animar_ecualizador)
+
 
 def dibujar_volumen(v):
     global volumen_actual, ultimo_volumen
@@ -629,11 +684,11 @@ def dibujar_volumen(v):
     if ultimo_volumen == (v, silenciado):
         return
     ultimo_volumen = (v, silenciado)
-    x = BARRA_X1 + (BARRA_X2 - BARRA_X1) * v
+    x = x_volumen(v)
     canvas.coords(barra_llena, BARRA_X1, VOLUMEN_Y, x, VOLUMEN_Y)
     canvas.coords(perilla, x, VOLUMEN_Y)
-    canvas.itemconfig(barra_llena, state=estado_item(not silenciado))
-    canvas.itemconfig(perilla, state=estado_item(not silenciado))
+    for item in (barra_llena, perilla):
+        canvas.itemconfig(item, state=estado_item(not silenciado))
     if silenciado or v == 0:
         icono = "🔇"
     elif v < 0.5:
@@ -654,24 +709,32 @@ def alternar_mute(e=None):
     dibujar_volumen(volumen_actual)
 
 
-#Si estaba silenciado, devuelve el sonido (al mover la barra o la rueda)
-def quitar_mute():
+def cambiar_volumen(v):
     global silenciado
+    v = limitar(v)
     if silenciado:
         silenciado = False
         poner_audio(mute=False)
-
-
-def volumen_desde_mouse(e):
-    v = min(1.0, max(0.0, (e.x - BARRA_X1) / (BARRA_X2 - BARRA_X1)))
-    quitar_mute()
     poner_audio(volumen=v)
     dibujar_volumen(v)
 
 
-#--- Barra de progreso
+def x_volumen(v):
+    return BARRA_X1 + (BARRA_X2 - BARRA_X1) * v
 
-#Guarda en que segundo va la cancion (solo se corrige si se desfasa)
+
+def volumen_desde_mouse(e):
+    cambiar_volumen((e.x - BARRA_X1) / (BARRA_X2 - BARRA_X1))
+    mostrar_globo(x_volumen(volumen_actual), VOLUMEN_Y - 6, f"{round(volumen_actual * 100)}%")
+
+
+def posicion_estimada():
+    if prog_duracion <= 0:
+        return 0.0
+    posicion = prog_base + (time.monotonic() - prog_momento if prog_sonando else 0)
+    return min(posicion, prog_duracion)
+
+
 def actualizar_progreso_base(datos):
     global prog_base, prog_momento, prog_duracion, prog_sonando, prog_salta
     desfase = abs(posicion_estimada() - datos["posicion"])
@@ -682,14 +745,6 @@ def actualizar_progreso_base(datos):
     prog_duracion = datos["duracion"]
     prog_sonando = datos["sonando"]
     prog_salta = datos["soporta_saltar"]
-
-
-#Calcula el segundo actual sumando el tiempo que paso desde la ultima lectura
-def posicion_estimada():
-    if prog_duracion <= 0:
-        return 0.0
-    posicion = prog_base + (time.monotonic() - prog_momento if prog_sonando else 0)
-    return min(posicion, prog_duracion)
 
 
 def dibujar_progreso():
@@ -707,7 +762,6 @@ def dibujar_progreso():
     canvas.itemconfig(tiempo_fin, text=formato_tiempo(prog_duracion))
 
 
-#Mueve la barra de progreso 4 veces por segundo
 def animar_progreso():
     if visible:
         dibujar_progreso()
@@ -719,17 +773,13 @@ def en_progreso(e):
             and PROG_X1 - 6 <= e.x <= PROG_X2 + 6 and abs(e.y - PROGRESO_Y) <= 7)
 
 
-#Salta a la parte de la cancion donde se hizo clic
 def saltar_desde_mouse(e):
     global prog_base, prog_momento
-    avance = min(1.0, max(0.0, (e.x - PROG_X1) / (PROG_X2 - PROG_X1)))
-    prog_base = avance * prog_duracion
+    prog_base = limitar((e.x - PROG_X1) / (PROG_X2 - PROG_X1)) * prog_duracion
     prog_momento = time.monotonic()
     dibujar_progreso()
     ejecutar(saltar_a(prog_base))
 
-
-#--- Titulo que se desplaza cuando no cabe
 
 def preparar_titulo(titulo):
     global marq_x, marq_dir, marq_pausa, marq_largo
@@ -739,7 +789,6 @@ def preparar_titulo(titulo):
     titulo_lienzo.coords(titulo_item, 0, 12)
 
 
-#Mueve el titulo de un lado a otro, con una pausa en cada extremo
 def mover_titulo():
     global marq_x, marq_dir, marq_pausa
     if marq_largo > 0 and visible:
@@ -748,7 +797,7 @@ def mover_titulo():
         else:
             marq_x += marq_dir
             if marq_x <= -marq_largo or marq_x >= 0:
-                marq_x = max(-marq_largo, min(0, marq_x))
+                marq_x = limitar(marq_x, -marq_largo, 0)
                 marq_dir = -marq_dir
                 marq_pausa = 60
             titulo_lienzo.coords(titulo_item, marq_x, 12)
@@ -756,8 +805,6 @@ def mover_titulo():
     else:
         root.after(300, mover_titulo)
 
-
-#--- Mouse sobre el widget
 
 def click(e):
     global arrastrando_volumen
@@ -777,25 +824,30 @@ def mover(e):
 def soltar(e):
     global arrastrando_volumen
     arrastrando_volumen = False
+    pasar_mouse(e)
 
 
-#La rueda del mouse sube o baja el volumen de a 5%
 def rueda(e):
-    if not sesiones_audio:
-        return
-    v = min(1.0, max(0.0, volumen_actual + (0.05 if e.delta > 0 else -0.05)))
-    quitar_mute()
-    poner_audio(volumen=v)
-    dibujar_volumen(v)
+    if sesiones_audio:
+        cambiar_volumen(volumen_actual + (0.05 if e.delta > 0 else -0.05))
+        globo_temporal(x_volumen(volumen_actual), VOLUMEN_Y - 6,
+                       f"{round(volumen_actual * 100)}%")
 
 
-#Pinta de verde la barra que esta bajo el mouse
 def pasar_mouse(e):
     global cursor_en_barra
     sobre_volumen = en_barra(e) or arrastrando_volumen
     sobre_progreso = en_progreso(e)
     canvas.itemconfig(barra_llena, fill=VERDE if sobre_volumen else "white")
     canvas.itemconfig(barra_prog, fill=VERDE if sobre_progreso else "white")
+    if sobre_progreso:
+        x = limitar(e.x, PROG_X1, PROG_X2)
+        segundos = (x - PROG_X1) / (PROG_X2 - PROG_X1) * prog_duracion
+        mostrar_globo(x, PROGRESO_Y - 4, formato_tiempo(segundos))
+    elif sobre_volumen:
+        mostrar_globo(x_volumen(volumen_actual), VOLUMEN_Y - 6, f"{round(volumen_actual * 100)}%")
+    elif cursor_en_barra:
+        ocultar_globo()
     if sobre_volumen or sobre_progreso:
         canvas.config(cursor="hand2")
         cursor_en_barra = True
@@ -803,8 +855,6 @@ def pasar_mouse(e):
         canvas.config(cursor="")
         cursor_en_barra = False
 
-
-#--- Mostrar los datos de la cancion
 
 def poner_portada(datos):
     global foto_actual, foto_aviso, ultima_portada
@@ -817,7 +867,7 @@ def poner_portada(datos):
     else:
         img = Image.open(io.BytesIO(datos))
         foto_actual = ImageTk.PhotoImage(redondear(img, TAM_PORTADA, 14))
-        foto_aviso = ImageTk.PhotoImage(redondear(img, TAM_AVISO, 8))
+        foto_aviso = ImageTk.PhotoImage(redondear(img, TAM_AVISO, 10))
         color = color_fondo(img)
     canvas.itemconfig(portada_item, image=foto_actual)
     canvas.itemconfig(nota_item, state=estado_item(datos is None))
@@ -847,7 +897,16 @@ def cambiar_aleatorio(activo, soportado):
     canvas.itemconfig(boton_aleatorio, fill=color_aleatorio, state=estado_item(soportado))
 
 
-#Muestra el nombre de la app que suena y vuelve a buscar su volumen
+def cambiar_repetir(modo, soportado):
+    global ultimo_repetir, color_repetir
+    if ultimo_repetir == (modo, soportado):
+        return
+    ultimo_repetir = (modo, soportado)
+    color_repetir = GRIS if modo == Repetir.NONE else VERDE
+    canvas.itemconfig(boton_repetir, fill=color_repetir, state=estado_item(soportado),
+                      text="🔂" if modo == Repetir.TRACK else "🔁")
+
+
 def cambiar_app(id_app):
     global ultima_app
     if id_app == ultima_app:
@@ -859,18 +918,19 @@ def cambiar_app(id_app):
 
 def mostrar(datos):
     global hay_musica
+    hay_musica = datos is not None
     if datos is None:
-        hay_musica = False
         cambiar_app("")
         cambiar_aleatorio(False, False)
+        cambiar_repetir(Repetir.NONE, False)
         cambiar_texto("Sin música", "Reproduce algo en tu app de música", "▶")
         poner_portada(None)
         actualizar_progreso_base({"posicion": 0, "duracion": 0, "sonando": False,
                                   "soporta_saltar": False, "nueva": True})
         return
-    hay_musica = True
     cambiar_app(datos["app"])
     cambiar_aleatorio(datos["aleatorio"], datos["soporta_aleatorio"])
+    cambiar_repetir(datos["repetir"], datos["soporta_repetir"])
     cambiar_texto(datos["titulo"], datos["artista"], "⏸" if datos["sonando"] else "▶")
     actualizar_progreso_base(datos)
     if datos["portada"] is not False:
@@ -879,12 +939,9 @@ def mostrar(datos):
         except Exception:
             poner_portada(None)
     if datos["nueva"] and not visible:
-        root.after(800, lambda: mostrar_aviso(datos["titulo"], datos["artista"]))
+        root.after(800, mostrar_aviso, datos["titulo"], datos["artista"])
 
 
-#--- Actualizacion periodica
-
-#Si la lectura de windows ya termino, muestra el resultado
 def recoger(intentos=30):
     global pendiente
     if pendiente is None:
@@ -899,7 +956,6 @@ def recoger(intentos=30):
         root.after(20, recoger, intentos - 1)
 
 
-#Pide la cancion en este momento, sin esperar la siguiente vuelta
 def refrescar_ahora():
     global pendiente
     if pendiente is None:
@@ -907,14 +963,12 @@ def refrescar_ahora():
     recoger()
 
 
-#Hace una accion y revisa enseguida para que el widget reaccione rapido
 def accion_rapida(nombre):
     ejecutar(accion(nombre))
     root.after(150, refrescar_ahora)
     root.after(600, refrescar_ahora)
 
 
-#Vuelta principal: lee la cancion cada medio segundo (cada 1 o 2 si esta oculto o sin musica)
 def actualizar():
     global pendiente, ticks
     recoger(0)
@@ -932,9 +986,6 @@ def actualizar():
     root.after(espera, actualizar)
 
 
-#--- Animaciones y mostrar/ocultar
-
-#Mueve una ventana en vertical y cambia su transparencia poco a poco (con frenado suave al final)
 def animar(ventana, x, y_inicio, y_fin, alfa_inicio, alfa_fin, al_terminar=None, paso=0, pasos=12):
     avance = 1 - (1 - paso / pasos) ** 3
     try:
@@ -949,6 +1000,22 @@ def animar(ventana, x, y_inicio, y_fin, alfa_inicio, alfa_fin, al_terminar=None,
         al_terminar()
 
 
+def aparecer(ventana, x, y, distancia=DESLIZ_VENTANA, al_terminar=None, pasos=12):
+    animar(ventana, x, y + distancia, y, 0.0, 1.0, al_terminar, pasos=pasos)
+
+
+def desaparecer(ventana, x, y, distancia=DESLIZ_VENTANA, al_terminar=None, pasos=12):
+    animar(ventana, x, y, y + distancia, 1.0, 0.0, al_terminar, pasos=pasos)
+
+
+def cerrar_ventana(ventana, animado=False, distancia=DESLIZ_VENTANA):
+    if animado:
+        desaparecer(ventana, ventana.winfo_x(), ventana.winfo_y(), distancia,
+                    al_terminar=ventana.destroy, pasos=10)
+    else:
+        ventana.destroy()
+
+
 def terminar_animacion():
     global animando
     animando = False
@@ -959,7 +1026,6 @@ def ocultar_del_todo():
     terminar_animacion()
 
 
-#Muestra el widget subiendo desde abajo, o lo oculta bajando y desvaneciendose
 def alternar():
     global visible, animando
     if animando:
@@ -969,68 +1035,59 @@ def alternar():
     if visible:
         visible = False
         cerrar_panel(animado=True)
-        animar(root, x, y, y + 24, 1.0, 0.0, ocultar_del_todo)
+        desaparecer(root, x, y, DESLIZ_WIDGET, ocultar_del_todo)
     else:
         visible = True
         cerrar_aviso()
         refrescar_ahora()
         refrescar_audio()
         root.attributes("-alpha", 0.0)
-        root.geometry(f"+{x}+{y + 24}")
+        root.geometry(f"+{x}+{y + DESLIZ_WIDGET}")
         root.deiconify()
         root.attributes("-topmost", True)
         root.focus_force()
-        animar(root, x, y + 24, y, 0.0, 1.0, terminar_animacion)
+        aparecer(root, x, y, DESLIZ_WIDGET, terminar_animacion)
 
-
-#--- Aviso al cambiar de cancion (solo con el widget oculto)
 
 def mostrar_aviso(titulo, artista):
-    global aviso, aviso_turno
     if not config.get("avisos", True) or visible:
         return
+    crear_aviso("Ahora suena", titulo, artista, foto_aviso, lambda: alternar())
+
+
+def crear_aviso(encabezado, titulo, subtitulo, imagen, al_click, ms=3000):
+    global aviso, aviso_turno
     cerrar_aviso()
     aviso_turno += 1
     turno = aviso_turno
     aviso = tk.Toplevel(root)
-    aviso.overrideredirect(True)
-    aviso.attributes("-topmost", True)
-    aviso.attributes("-transparentcolor", TRANSPARENTE)
-    aviso.configure(bg=TRANSPARENTE)
-    c = tk.Canvas(aviso, width=AVISO_ANCHO, height=AVISO_ALTO, bg=TRANSPARENTE,
-                  highlightthickness=0)
-    c.pack()
-    rect_redondeado(0, 0, AVISO_ANCHO - 1, AVISO_ALTO - 1, 16, lienzo=c, fill=FONDO_BASE)
-    c.create_image(10, AVISO_ALTO / 2, anchor="w", image=foto_aviso)
-    texto_x = 10 + TAM_AVISO + 10
-    ancho_texto = AVISO_ANCHO - texto_x - 12
-    c.create_text(texto_x, 16, anchor="w", text="Ahora suena", fill=VERDE,
-                  font=("Segoe UI", 8))
-    c.create_text(texto_x, 33, anchor="w", fill="white", font=fuente_aviso,
+    c = ventana_flotante(aviso, AVISO_ANCHO, AVISO_ALTO)
+    rect_redondeado(0, 0, AVISO_ANCHO - 1, AVISO_ALTO - 1, 20, lienzo=c, fill=FONDO_BASE)
+    margen = (AVISO_ALTO - TAM_AVISO) // 2
+    c.create_image(margen, AVISO_ALTO / 2, anchor="w", image=imagen)
+    texto_x = margen + TAM_AVISO + 12
+    ancho_texto = AVISO_ANCHO - texto_x - 14
+    c.create_text(texto_x, 20, anchor="w", text=encabezado, fill=VERDE, font=(FUENTE, 9))
+    c.create_text(texto_x, 42, anchor="w", fill="white", font=fuente_aviso,
                   text=recortar(titulo, fuente_aviso, ancho_texto))
-    c.create_text(texto_x, 50, anchor="w", fill="#b3b3b3", font=fuente_artista,
-                  text=recortar(artista, fuente_artista, ancho_texto))
-    c.bind("<Button-1>", lambda e: (cerrar_aviso(), alternar()))
-    x, y = posicion_esquina(AVISO_ALTO)
+    c.create_text(texto_x, 63, anchor="w", fill=TEXTO_SECUNDARIO, font=fuente_aviso_artista,
+                  text=recortar(subtitulo, fuente_aviso_artista, ancho_texto))
+    c.bind("<Button-1>", lambda e: (cerrar_aviso(), al_click()))
+    c.config(cursor="hand2")
+    x, y = posicion_arriba()
     aviso.attributes("-alpha", 0.0)
-    aviso.geometry(f"{AVISO_ANCHO}x{AVISO_ALTO}+{x}+{y + 16}")
-    animar(aviso, x, y + 16, y, 0.0, 1.0)
-    root.after(3000, lambda: cerrar_aviso(turno, animado=True))
+    aviso.geometry(f"{AVISO_ANCHO}x{AVISO_ALTO}+{x}+{y - DESLIZ_VENTANA}")
+    aparecer(aviso, x, y, -DESLIZ_VENTANA)
+    root.after(ms, lambda: cerrar_aviso(turno, animado=True))
 
 
-#Cierra el aviso (si viene un turno viejo, no cierra uno nuevo)
 def cerrar_aviso(turno=None, animado=False):
     global aviso
     if turno is not None and turno != aviso_turno:
         return
     ventana, aviso = aviso, None
-    if ventana is None:
-        return
-    if animado:
-        x, y = ventana.winfo_x(), ventana.winfo_y()
-        animar(ventana, x, y, y + 16, 1.0, 0.0, ventana.destroy, pasos=10)
-    else:
-        ventana.destroy()
+    if ventana is not None:
+        cerrar_ventana(ventana, animado, -DESLIZ_VENTANA)
 
 
 def alternar_avisos(nuevo=None):
@@ -1040,11 +1097,103 @@ def alternar_avisos(nuevo=None):
     icono_bandeja.update_menu()
 
 
-#--- Mensajes que llegan de otros hilos (atajos, bandeja, busqueda de albumes)
+def numeros_version(texto):
+    return tuple(int(n) for n in re.findall(r"\d+", texto or ""))
+
+
+def consultar_version():
+    try:
+        datos = json.loads(descargar(URL_ULTIMA_VERSION))
+        etiqueta = datos.get("tag_name", "")
+        if numeros_version(etiqueta) > numeros_version(VERSION):
+            eventos.put(("version_nueva", {"version": etiqueta.lstrip("vV"),
+                                           "url": datos.get("html_url") or URL_DESCARGAS,
+                                           "archivos": datos.get("assets", [])}))
+    except Exception:
+        pass
+
+
+def elegir_archivo(archivos):
+    for extension in (".exe", ".zip", ".rar"):
+        for archivo in archivos:
+            if archivo.get("name", "").lower().endswith(extension):
+                return archivo
+    return None
+
+
+def preparar_instalador(archivo):
+    carpeta = tempfile.mkdtemp(prefix="sonando_")
+    ruta = os.path.join(carpeta, os.path.basename(archivo["name"]))
+    with open(ruta, "wb") as f:
+        f.write(descargar(archivo["browser_download_url"]))
+    nombre = ruta.lower()
+    if nombre.endswith(".exe"):
+        return ruta
+    if nombre.endswith(".zip"):
+        with zipfile.ZipFile(ruta) as comprimido:
+            comprimido.extractall(carpeta)
+    else:
+        subprocess.run(["tar", "-xf", ruta, "-C", carpeta], check=True,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    for raiz, _, nombres in os.walk(carpeta):
+        for nombre_archivo in nombres:
+            if nombre_archivo.lower().endswith(".exe"):
+                return os.path.join(raiz, nombre_archivo)
+    return None
+
+
+def descargar_actualizacion(dato):
+    try:
+        archivo = elegir_archivo(dato["archivos"])
+        instalador = preparar_instalador(archivo) if archivo else None
+        eventos.put(("instalar_listo", instalador) if instalador else ("instalar_error", None))
+    except Exception:
+        eventos.put(("instalar_error", None))
+
+
+def instalar(ruta):
+    subprocess.Popen([ruta, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"],
+                     creationflags=subprocess.DETACHED_PROCESS)
+    salir()
+
+
+def fallo_instalacion():
+    crear_aviso("No se pudo actualizar", f"Sonando {nueva_version['version']}",
+                "Haz clic para descargarla a mano", foto_logo_aviso, abrir_descarga, ms=8000)
+
+
+def revisar_version():
+    if nueva_version is None:
+        threading.Thread(target=consultar_version, daemon=True).start()
+    root.after(REVISAR_CADA_MS, revisar_version)
+
+
+def abrir_descarga():
+    os.startfile(nueva_version["url"] if nueva_version else URL_DESCARGAS)
+
+
+def avisar_version(dato):
+    global nueva_version
+    nueva_version = dato
+    icono_bandeja.update_menu()
+    if getattr(sys, "frozen", False) and elegir_archivo(dato["archivos"]):
+        crear_aviso("Nueva versión disponible", f"Instalando Sonando {dato['version']}…",
+                    "Se volverá a abrir solo en unos segundos", foto_logo_aviso,
+                    abrir_descarga, ms=8000)
+        threading.Thread(target=descargar_actualizacion, args=(dato,), daemon=True).start()
+    else:
+        crear_aviso("Nueva versión disponible", f"Sonando {dato['version']}",
+                    "Haz clic para descargarla", foto_logo_aviso, abrir_descarga, ms=8000)
+
 
 def revisar_eventos():
-    while not eventos.empty():
-        evento = eventos.get()
+    acciones = {"alternar": alternar, "config": abrir_config_atajo, "cerrar": salir,
+                "cerrar_todo": cerrar_todo, "avisos": alternar_avisos}
+    while True:
+        try:
+            evento = eventos.get_nowait()
+        except queue.Empty:
+            break
         if isinstance(evento, tuple):
             tipo, dato = evento
             if tipo == "album_ok":
@@ -1055,18 +1204,21 @@ def revisar_eventos():
                 dibujar_panel()
             elif tipo == "album_error":
                 dibujar_panel(dato)
+            elif tipo == "version_nueva":
+                avisar_version(dato)
+            elif tipo == "instalar_listo":
+                instalar(dato)
+            elif tipo == "instalar_error":
+                fallo_instalacion()
         elif evento in ("prev", "next"):
             accion_rapida(evento)
-        else:
-            {"alternar": alternar, "config": abrir_config_atajo, "cerrar": salir,
-             "cerrar_todo": cerrar_todo, "avisos": alternar_avisos}.get(evento, lambda: None)()
+        elif evento in acciones:
+            acciones[evento]()
     try:
         root.after(20, revisar_eventos)
     except tk.TclError:
         pass
 
-
-#--- Ventana para cambiar el atajo de mostrar/ocultar
 
 def abrir_config_atajo():
     ventana = tk.Toplevel(root)
@@ -1077,32 +1229,25 @@ def abrir_config_atajo():
     x, y = posicion_esquina()
     ventana.geometry(f"300x150+{x}+{y - 190}")
 
-    tk.Label(ventana, text="Presiona el nuevo atajo", fg="#c8c8c8", bg=FONDO_BASE,
-             font=("Segoe UI", 10)).pack(pady=(16, 4))
+    tk.Label(ventana, text="Presiona el nuevo atajo", fg=TEXTO_CLARO, bg=FONDO_BASE,
+             font=(FUENTE, 10)).pack(pady=(16, 4))
     etiqueta = tk.Label(ventana, text=config["texto"], fg="white", bg=FONDO_BASE,
-                        font=("Segoe UI", 14, "bold"))
+                        font=(FUENTE, 14, "bold"))
     etiqueta.pack()
-    aviso_texto = tk.Label(ventana, text="", fg="#ff6b6b", bg=FONDO_BASE,
-                           font=("Segoe UI", 8))
+    aviso_texto = tk.Label(ventana, text="", fg="#ff6b6b", bg=FONDO_BASE, font=(FUENTE, 8))
     aviso_texto.pack()
 
     nuevo = {}
 
-    #Lee la combinacion presionada (tiene que llevar Ctrl, Alt o Shift)
     def tecla(e):
         if e.keysym in MODIFICADORES:
             return "break"
         mods = 0
         partes = []
-        if e.state & 0x4:
-            mods |= 0x0002
-            partes.append("Ctrl")
-        if e.state & 0x20000:
-            mods |= 0x0001
-            partes.append("Alt")
-        if e.state & 0x1:
-            mods |= 0x0004
-            partes.append("Shift")
+        for bit, modificador, nombre in MODIFICADORES_TK:
+            if e.state & bit:
+                mods |= modificador
+                partes.append(nombre)
         if not mods:
             aviso_texto.config(text="Usa al menos Ctrl, Alt o Shift")
             return "break"
@@ -1112,7 +1257,6 @@ def abrir_config_atajo():
         aviso_texto.config(text="")
         return "break"
 
-    #Prueba registrar el atajo; si otro programa lo usa, deja el anterior
     def guardar():
         if not nuevo:
             ventana.destroy()
@@ -1139,8 +1283,6 @@ def abrir_config_atajo():
     ventana.focus_force()
 
 
-#--- Cerrar
-
 def salir():
     try:
         icono_bandeja.stop()
@@ -1150,7 +1292,6 @@ def salir():
     root.destroy()
 
 
-#Cierra el widget y la app de musica (nunca cierra navegadores)
 def cerrar_todo():
     refrescar_sesiones_audio()
     procesos = set()
@@ -1168,13 +1309,10 @@ def cerrar_todo():
     salir()
 
 
-#--- Panel de albumes y playlists (Spotify y YouTube Music)
-
 def ruta_portada(id_album):
     return os.path.join(CARPETA_PORTADAS, f"{id_album}.jpg")
 
 
-#Miniatura de la lista (se guarda para no cargarla cada vez)
 def foto_album(id_album):
     if id_album not in fotos_albumes:
         try:
@@ -1185,7 +1323,6 @@ def foto_album(id_album):
     return fotos_albumes[id_album]
 
 
-#Reconoce el link: devuelve (servicio, tipo, codigo) o None
 def leer_link(texto):
     if "spotify" in texto:
         encontrado = re.search(r"(album|playlist)[/:]([A-Za-z0-9]{22})", texto)
@@ -1198,15 +1335,14 @@ def leer_link(texto):
     return None
 
 
-#Descarga una pagina o imagen
 def descargar(url):
     pedido = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(pedido, timeout=8) as respuesta:
         return respuesta.read()
 
 
-#Pide nombre, artista y caratula (corre en otro hilo para no congelar la ventana)
 def buscar_album(servicio, tipo, id_album):
+    es_playlist = tipo == "playlist"
     try:
         if servicio == "spotify":
             url = f"https://open.spotify.com/{tipo}/{id_album}"
@@ -1216,7 +1352,7 @@ def buscar_album(servicio, tipo, id_album):
             consulta = ("https://www.youtube.com/oembed?format=json&url="
                         + urllib.parse.quote(url, safe=""))
         datos = json.loads(descargar(consulta))
-        titulo = datos.get("title") or ("Playlist" if tipo == "playlist" else "Álbum")
+        titulo = datos.get("title") or ("Playlist" if es_playlist else "Álbum")
         artista = datos.get("author_name", "").removesuffix(" - Topic")
         if servicio == "spotify":
             try:
@@ -1224,14 +1360,14 @@ def buscar_album(servicio, tipo, id_album):
                 encontrado = re.search(r'<meta property="og:description" content="([^"]*)"', pagina)
                 if encontrado:
                     partes = html.unescape(encontrado.group(1)).split(" · ")
-                    if tipo == "playlist":
+                    if es_playlist:
                         artista = "Playlist · " + partes[1] if len(partes) > 1 else "Playlist"
                     else:
                         artista = partes[0]
             except Exception:
                 pass
         if not artista:
-            artista = "Playlist" if tipo == "playlist" else ""
+            artista = "Playlist" if es_playlist else ""
         if datos.get("thumbnail_url"):
             imagen = descargar(datos["thumbnail_url"])
             os.makedirs(CARPETA_PORTADAS, exist_ok=True)
@@ -1272,7 +1408,6 @@ def quitar_album(id_album):
     dibujar_panel()
 
 
-#Abre el album en la app de Spotify o en YouTube Music
 def abrir_album(album):
     id_album = album["id"]
     if album.get("servicio", "spotify") == "youtube":
@@ -1286,7 +1421,6 @@ def abrir_album(album):
     cerrar_panel()
 
 
-#Texto gris de ayuda dentro del cuadro para pegar el link
 def guia_entrada(mostrar_guia):
     if mostrar_guia and not entrada.get():
         entrada.insert(0, TEXTO_GUIA)
@@ -1299,7 +1433,7 @@ def guia_entrada(mostrar_guia):
 def rueda_panel(e):
     global desplazamiento
     tope = max(0, len(config["albumes"]) - PANEL_MAX)
-    desplazamiento = max(0, min(tope, desplazamiento + (-1 if e.delta > 0 else 1)))
+    desplazamiento = limitar(desplazamiento + (-1 if e.delta > 0 else 1), 0, tope)
     dibujar_panel()
 
 
@@ -1309,7 +1443,6 @@ def menu_quitar(e, id_album):
     menu_album.tk_popup(e.x_root, e.y_root)
 
 
-#Dibuja el panel completo (se vuelve a dibujar cada vez que cambia algo)
 def dibujar_panel(aviso_panel=""):
     if panel is None:
         return
@@ -1323,26 +1456,23 @@ def dibujar_panel(aviso_panel=""):
     panel.geometry(f"{ANCHO}x{alto}+{root.winfo_x()}+{root.winfo_y() - alto - 8}")
     rect_redondeado(0, 0, ANCHO - 1, alto - 1, 20, lienzo=c, fill=FONDO_BASE)
 
-    #Encabezado
     c.create_text(16, PANEL_CAB / 2, anchor="w", text="Tus álbumes y playlists",
-                  fill="white", font=("Segoe UI", 10, "bold"))
+                  fill="white", font=(FUENTE, 10, "bold"))
     if aviso_panel:
         c.create_text(ANCHO - 40, PANEL_CAB / 2, anchor="e", text=aviso_panel,
-                      fill="#ff9b9b", font=("Segoe UI", 8))
+                      fill="#ff9b9b", font=(FUENTE, 8))
     elif len(albumes) > PANEL_MAX:
         fin = desplazamiento + len(visibles)
         c.create_text(ANCHO - 40, PANEL_CAB / 2, anchor="e", fill=GRIS,
-                      text=f"{desplazamiento + 1}–{fin} de {len(albumes)}",
-                      font=("Segoe UI", 8))
-    boton_cerrar = c.create_text(ANCHO - 18, PANEL_CAB / 2, text="✕", fill="#777",
-                                 font=("Segoe UI", 9))
-    c.tag_bind(boton_cerrar, "<Button-1>", lambda e: cerrar_panel(animado=True))
+                      text=f"{desplazamiento + 1}–{fin} de {len(albumes)}", font=(FUENTE, 8))
+    boton_cerrar = c.create_text(ANCHO - 18, PANEL_CAB / 2, text="✕", fill=GRIS_BOTON,
+                                 font=(FUENTE, 9))
+    hacer_clicable(boton_cerrar, lambda: cerrar_panel(animado=True), lienzo=c)
 
     if not visibles:
         c.create_text(ANCHO / 2, PANEL_CAB + PANEL_FILA / 2, fill=GRIS,
-                      text="Todavía no tienes nada guardado", font=("Segoe UI", 9))
+                      text="Todavía no tienes nada guardado", font=(FUENTE, 9))
 
-    #Filas de la lista
     for i, album in enumerate(visibles):
         arriba = PANEL_CAB + i * PANEL_FILA
         etiqueta = f"fila{i}"
@@ -1354,44 +1484,34 @@ def dibujar_panel(aviso_panel=""):
         c.create_text(62, arriba + 18, anchor="w", fill="white", tags=etiqueta,
                       text=recortar(album["titulo"], fuente_fila, ANCHO - 170),
                       font=fuente_fila)
-        c.create_text(62, arriba + 34, anchor="w", fill="#b3b3b3", tags=etiqueta,
+        c.create_text(62, arriba + 34, anchor="w", fill=TEXTO_SECUNDARIO, tags=etiqueta,
                       text=recortar(album["artista"], fuente_artista, ANCHO - 90),
                       font=fuente_artista)
         c.create_text(ANCHO - 20, arriba + 18, anchor="e", tags=etiqueta,
                       text=NOMBRE_SERVICIO[servicio], fill=COLOR_SERVICIO[servicio],
-                      font=("Segoe UI", 8))
-        c.tag_bind(etiqueta, "<Enter>",
-                   lambda e, f=fila: (c.itemconfig(f, fill=FONDO_HOVER), c.config(cursor="hand2")))
-        c.tag_bind(etiqueta, "<Leave>",
-                   lambda e, f=fila: (c.itemconfig(f, fill=FONDO_BASE), c.config(cursor="")))
-        c.tag_bind(etiqueta, "<Button-1>", lambda e, a=album: abrir_album(a))
+                      font=(FUENTE, 8))
+        hacer_clicable(etiqueta, lambda a=album: abrir_album(a),
+                       entrar=lambda f=fila: c.itemconfig(f, fill=FONDO_HOVER),
+                       salir=lambda f=fila: c.itemconfig(f, fill=FONDO_BASE),
+                       lienzo=c)
         c.tag_bind(etiqueta, "<Button-3>", lambda e, a=album["id"]: menu_quitar(e, a))
 
-    #Cuadro para pegar el link y boton Agregar
-    pie = PANEL_CAB + filas * PANEL_FILA
-    c.create_window(16, pie + PANEL_PIE / 2 - 4, anchor="w", window=entrada,
+    medio_pie = PANEL_CAB + filas * PANEL_FILA + PANEL_PIE / 2
+    c.create_window(16, medio_pie - 4, anchor="w", window=entrada,
                     width=ANCHO - 120, height=28)
-    rect_redondeado(ANCHO - 96, pie + PANEL_PIE / 2 - 18, ANCHO - 16, pie + PANEL_PIE / 2 + 10,
+    rect_redondeado(ANCHO - 96, medio_pie - 18, ANCHO - 16, medio_pie + 10,
                     8, lienzo=c, fill=VERDE, tags="agregar")
-    c.create_text(ANCHO - 56, pie + PANEL_PIE / 2 - 4, text="Agregar", fill="#0b0b0b",
-                  font=("Segoe UI", 9, "bold"), tags="agregar")
-    c.tag_bind("agregar", "<Button-1>", lambda e: agregar_album())
-    c.tag_bind("agregar", "<Enter>", lambda e: c.config(cursor="hand2"))
-    c.tag_bind("agregar", "<Leave>", lambda e: c.config(cursor=""))
+    c.create_text(ANCHO - 56, medio_pie - 4, text="Agregar", fill="#0b0b0b",
+                  font=(FUENTE, 9, "bold"), tags="agregar")
+    hacer_clicable("agregar", agregar_album, lienzo=c)
 
 
 def abrir_panel():
     global panel, panel_canvas, entrada
     panel = tk.Toplevel(root)
-    panel.overrideredirect(True)
-    panel.attributes("-topmost", True)
-    panel.attributes("-transparentcolor", TRANSPARENTE)
-    panel.configure(bg=TRANSPARENTE)
-    panel_canvas = tk.Canvas(panel, width=ANCHO, height=100, bg=TRANSPARENTE,
-                             highlightthickness=0)
-    panel_canvas.pack()
+    panel_canvas = ventana_flotante(panel, ANCHO, 100)
     entrada = tk.Entry(panel_canvas, bg=FONDO_HOVER, fg="white", insertbackground="white",
-                       relief="flat", font=("Segoe UI", 9))
+                       relief="flat", font=(FUENTE, 9))
     entrada.bind("<Button-1>", lambda e: entrada.focus_force())
     entrada.bind("<FocusIn>", lambda e: guia_entrada(False))
     entrada.bind("<FocusOut>", lambda e: guia_entrada(True))
@@ -1402,24 +1522,15 @@ def abrir_panel():
     panel.attributes("-alpha", 0.0)
     dibujar_panel()
     panel.update_idletasks()
-    x, y = panel.winfo_x(), panel.winfo_y()
-    animar(panel, x, y + 16, y, 0.0, 1.0, pasos=10)
+    aparecer(panel, panel.winfo_x(), panel.winfo_y(), pasos=10)
 
 
-#Cierra el panel; con animado=True baja y se desvanece antes de cerrarse
 def cerrar_panel(animado=False):
     global panel, panel_canvas, entrada
     ventana = panel
-    panel = None
-    panel_canvas = None
-    entrada = None
-    if ventana is None:
-        return
-    if animado:
-        x, y = ventana.winfo_x(), ventana.winfo_y()
-        animar(ventana, x, y, y + 16, 1.0, 0.0, ventana.destroy, pasos=10)
-    else:
-        ventana.destroy()
+    panel = panel_canvas = entrada = None
+    if ventana is not None:
+        cerrar_ventana(ventana, animado)
 
 
 def alternar_panel():
@@ -1429,15 +1540,11 @@ def alternar_panel():
         cerrar_panel(animado=True)
 
 
-#Clases
-
-#Registra los atajos de teclado en windows y los escucha en un hilo aparte
 class Atajo:
     def __init__(self):
         self.hilo = None
         self.hilo_id = None
 
-    #Registra el atajo de mostrar/ocultar (id 1) y los fijos; devuelve False si esta ocupado
     def registrar(self, mods, vk):
         self.detener()
         listo = threading.Event()
@@ -1445,7 +1552,8 @@ class Atajo:
 
         def escuchar():
             self.hilo_id = kernel32.GetCurrentThreadId()
-            resultado["ok"] = bool(user32.RegisterHotKey(None, 1, mods | MOD_NOREPEAT, vk))
+            resultado["ok"] = bool(user32.RegisterHotKey(None, ID_ATAJO_PRINCIPAL,
+                                                         mods | MOD_NOREPEAT, vk))
             if not resultado["ok"]:
                 listo.set()
                 return
@@ -1455,12 +1563,11 @@ class Atajo:
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == WM_HOTKEY:
-                    if msg.wParam == 1:
+                    if msg.wParam == ID_ATAJO_PRINCIPAL:
                         eventos.put("alternar")
                     elif msg.wParam in ATAJOS_FIJOS:
                         eventos.put(ATAJOS_FIJOS[msg.wParam][2])
-            user32.UnregisterHotKey(None, 1)
-            for id_atajo in ATAJOS_FIJOS:
+            for id_atajo in (ID_ATAJO_PRINCIPAL, *ATAJOS_FIJOS):
                 user32.UnregisterHotKey(None, id_atajo)
 
         self.hilo = threading.Thread(target=escuchar, daemon=True)
@@ -1468,178 +1575,168 @@ class Atajo:
         listo.wait(2)
         return resultado["ok"]
 
-    #Detiene el hilo y libera los atajos
     def detener(self):
         if self.hilo and self.hilo.is_alive():
             user32.PostThreadMessageW(self.hilo_id, WM_QUIT, 0, 0)
             self.hilo.join(1)
 
 
-#Rectangulo de windows (se usa para saber donde esta la barra de tareas)
 class RECT(ctypes.Structure):
     _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
-#Programa principal
+if __name__ == "__main__":
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    config = cargar_config()
 
-#--- Arranque: hilo de fondo y configuracion
-threading.Thread(target=loop.run_forever, daemon=True).start()
-config = cargar_config()
+    root = tk.Tk()
+    canvas = ventana_flotante(root, ANCHO, ALTO)
 
-#--- Ventana sin bordes, siempre encima y con fondo transparente
-root = tk.Tk()
-root.overrideredirect(True)
-root.attributes("-topmost", True)
-root.attributes("-transparentcolor", TRANSPARENTE)
-root.configure(bg=TRANSPARENTE)
+    fuente_titulo = tkfont.Font(family=FUENTE, size=12, weight="bold")
+    fuente_artista = tkfont.Font(family=FUENTE, size=9)
+    fuente_fila = tkfont.Font(family=FUENTE, size=10)
+    fuente_aviso = tkfont.Font(family=FUENTE, size=12, weight="bold")
+    fuente_aviso_artista = tkfont.Font(family=FUENTE, size=10)
+    fuente_globo = tkfont.Font(family=FUENTE, size=8)
 
-canvas = tk.Canvas(root, width=ANCHO, height=ALTO, bg=TRANSPARENTE, highlightthickness=0)
-canvas.pack()
+    fondo = rect_redondeado(0, 0, ANCHO - 1, ALTO - 1, 26, fill=FONDO_BASE)
+    fotos_vacias = tuple(ImageTk.PhotoImage(redondear(Image.new("RGB", (t, t), FONDO_HOVER), t, r))
+                         for t, r in ((TAM_PORTADA, 14), (TAM_AVISO, 10)))
+    foto_actual, foto_aviso = fotos_vacias
+    foto_logo_aviso = ImageTk.PhotoImage(dibujar_logo(TAM_AVISO))
+    portada_item = canvas.create_image(MARGEN, MARGEN, anchor="nw", image=foto_actual)
+    nota_item = canvas.create_text(MARGEN + TAM_PORTADA / 2, MARGEN + TAM_PORTADA / 2,
+                                   text="♪", fill="#666", font=(FUENTE, 28))
 
-#--- Fuentes
-fuente_titulo = tkfont.Font(family="Segoe UI", size=12, weight="bold")
-fuente_artista = tkfont.Font(family="Segoe UI", size=9)
-fuente_fila = tkfont.Font(family="Segoe UI", size=10)
-fuente_aviso = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+    app_item = canvas.create_text(APP_X, APP_Y, anchor="w", text="", fill=GRIS,
+                                  font=(FUENTE, 8))
+    barras_ecualizador = [canvas.create_rectangle(0, 0, 0, 0, fill=MORADO, outline="",
+                                                  tags="ecualizador") for _ in range(3)]
+    titulo_lienzo = tk.Canvas(canvas, width=TEXTO_ANCHO, height=24, bg=FONDO_BASE,
+                              highlightthickness=0)
+    titulo_item = titulo_lienzo.create_text(0, 12, anchor="w", text="", fill="white",
+                                            font=fuente_titulo)
+    titulo_lienzo.bind("<MouseWheel>", rueda)
+    canvas.create_window(TEXTO_X, TITULO_Y, anchor="w", window=titulo_lienzo)
+    artista_item = canvas.create_text(TEXTO_X, ARTISTA_Y, anchor="w", text="", fill=TEXTO_CLARO,
+                                      font=fuente_artista)
 
-#--- Fondo y caratula
-fondo = rect_redondeado(0, 0, ANCHO - 1, ALTO - 1, 26, fill=FONDO_BASE)
-fotos_vacias = tuple(ImageTk.PhotoImage(redondear(Image.new("RGB", (t, t), FONDO_HOVER), t, r))
-                     for t, r in ((TAM_PORTADA, 14), (TAM_AVISO, 8)))
-foto_actual, foto_aviso = fotos_vacias
-portada_item = canvas.create_image(MARGEN, MARGEN, anchor="nw", image=foto_actual)
-nota_item = canvas.create_text(MARGEN + TAM_PORTADA / 2, MARGEN + TAM_PORTADA / 2,
-                               text="♪", fill="#666", font=("Segoe UI", 28))
+    tiempo_ini = canvas.create_text(TEXTO_X, PROGRESO_Y, anchor="w", text="0:00",
+                                    fill=TEXTO_SECUNDARIO, font=(FUENTE, 8), tags="progreso")
+    canvas.create_line(PROG_X1, PROGRESO_Y, PROG_X2, PROGRESO_Y, fill=GRIS_OSCURO, width=3,
+                       capstyle="round", tags="progreso")
+    barra_prog = canvas.create_line(PROG_X1, PROGRESO_Y, PROG_X1, PROGRESO_Y, fill="white",
+                                    width=3, capstyle="round", tags="progreso")
+    tiempo_fin = canvas.create_text(ANCHO - 20, PROGRESO_Y, anchor="e", text="0:00",
+                                    fill=TEXTO_SECUNDARIO, font=(FUENTE, 8), tags="progreso")
 
-#--- Textos: app, titulo (en su propio lienzo para poder desplazarlo) y artista
-app_item = canvas.create_text(TEXTO_X, APP_Y, anchor="w", text="", fill=GRIS,
-                              font=("Segoe UI", 8))
-titulo_lienzo = tk.Canvas(canvas, width=TEXTO_ANCHO, height=24, bg=FONDO_BASE,
-                          highlightthickness=0)
-titulo_item = titulo_lienzo.create_text(0, 12, anchor="w", text="", fill="white",
-                                        font=fuente_titulo)
-titulo_lienzo.bind("<MouseWheel>", rueda)
-canvas.create_window(TEXTO_X, TITULO_Y, anchor="w", window=titulo_lienzo)
-artista_item = canvas.create_text(TEXTO_X, ARTISTA_Y, anchor="w", text="", fill="#c8c8c8",
-                                  font=fuente_artista)
+    boton(CENTRO - PASO, BOTONES_Y, "⏮", lambda: accion_rapida("prev"))
+    boton(CENTRO + PASO, BOTONES_Y, "⏭", lambda: accion_rapida("next"))
 
-#--- Barra de progreso
-tiempo_ini = canvas.create_text(TEXTO_X, PROGRESO_Y, anchor="w", text="0:00", fill="#b3b3b3",
-                                font=("Segoe UI", 8), tags="progreso")
-canvas.create_line(PROG_X1, PROGRESO_Y, PROG_X2, PROGRESO_Y, fill="#555555", width=3,
-                   capstyle="round", tags="progreso")
-barra_prog = canvas.create_line(PROG_X1, PROGRESO_Y, PROG_X1, PROGRESO_Y, fill="white",
-                                width=3, capstyle="round", tags="progreso")
-tiempo_fin = canvas.create_text(ANCHO - 20, PROGRESO_Y, anchor="e", text="0:00",
-                                fill="#b3b3b3", font=("Segoe UI", 8),
-                                tags="progreso")
+    boton_aleatorio = canvas.create_text(CENTRO - PASO * 1.9, BOTONES_Y, text="🔀",
+                                         fill=color_aleatorio, state="hidden",
+                                         font=(FUENTE_SIMBOLOS, 11))
+    hacer_clicable(boton_aleatorio, lambda: accion_rapida("aleatorio"),
+                   entrar=lambda: canvas.itemconfig(boton_aleatorio, fill="white"),
+                   salir=lambda: canvas.itemconfig(boton_aleatorio, fill=color_aleatorio))
 
-#--- Botones de reproduccion
-boton(CENTRO - PASO, BOTONES_Y, "⏮", lambda: accion_rapida("prev"))
-boton(CENTRO + PASO, BOTONES_Y, "⏭", lambda: accion_rapida("next"))
+    boton_repetir = canvas.create_text(CENTRO + PASO * 1.9, BOTONES_Y, text="🔁",
+                                       fill=color_repetir, state="hidden",
+                                       font=(FUENTE_SIMBOLOS, 11))
+    hacer_clicable(boton_repetir, lambda: accion_rapida("repetir"),
+                   entrar=lambda: canvas.itemconfig(boton_repetir, fill="white"),
+                   salir=lambda: canvas.itemconfig(boton_repetir, fill=color_repetir))
 
-boton_aleatorio = canvas.create_text(CENTRO - PASO * 1.9, BOTONES_Y, text="🔀",
-                                     fill=color_aleatorio, state="hidden",
-                                     font=("Segoe UI Symbol", 11))
-canvas.tag_bind(boton_aleatorio, "<Button-1>", lambda e: accion_rapida("aleatorio"))
-canvas.tag_bind(boton_aleatorio, "<Enter>",
-                lambda e: canvas.itemconfig(boton_aleatorio, fill="white"))
-canvas.tag_bind(boton_aleatorio, "<Leave>",
-                lambda e: canvas.itemconfig(boton_aleatorio, fill=color_aleatorio))
-cursor_mano(boton_aleatorio)
+    circulo_blanco = circulo_suave(38, "white")
+    circulo_verde = circulo_suave(38, VERDE)
+    circulo = canvas.create_image(CENTRO, BOTONES_Y, image=circulo_blanco, tags="play")
+    canvas.create_text(CENTRO + 1, BOTONES_Y, text="▶", fill="#111", font=(FUENTE_SIMBOLOS, 12),
+                       tags=("play", "icono_play"))
+    hacer_clicable("play", lambda: accion_rapida("play"),
+                   entrar=lambda: hover_play(True), salir=lambda: hover_play(False))
 
-circulo_blanco = circulo_suave(38, "white")
-circulo_verde = circulo_suave(38, VERDE)
-circulo = canvas.create_image(CENTRO, BOTONES_Y, image=circulo_blanco,
-                              tags="play")
-canvas.create_text(CENTRO + 1, BOTONES_Y, text="▶", fill="#111", font=("Segoe UI Symbol", 12),
-                   tags=("play", "icono_play"))
+    icono_volumen = canvas.create_text(TEXTO_X + 8, VOLUMEN_Y, text="🔉", fill="#bbbbbb",
+                                       font=(FUENTE_SIMBOLOS, 10))
+    clicable_con_color(icono_volumen, alternar_mute, "#bbbbbb", VERDE)
+    canvas.create_line(BARRA_X1, VOLUMEN_Y, BARRA_X2, VOLUMEN_Y, fill=GRIS_OSCURO, width=4,
+                       capstyle="round")
+    barra_llena = canvas.create_line(BARRA_X1, VOLUMEN_Y, BARRA_X1, VOLUMEN_Y, fill="white",
+                                     width=4, capstyle="round")
+    perilla_img = circulo_suave(12, "white")
+    perilla = canvas.create_image(BARRA_X1, VOLUMEN_Y, image=perilla_img)
 
-#--- Volumen
-icono_volumen = canvas.create_text(TEXTO_X + 8, VOLUMEN_Y, text="🔉", fill="#bbbbbb",
-                                   font=("Segoe UI Symbol", 10))
-canvas.tag_bind(icono_volumen, "<Button-1>", alternar_mute)
-efecto_hover(icono_volumen, "#bbbbbb", VERDE)
-canvas.create_line(BARRA_X1, VOLUMEN_Y, BARRA_X2, VOLUMEN_Y, fill="#555555", width=4,
-                   capstyle="round")
-barra_llena = canvas.create_line(BARRA_X1, VOLUMEN_Y, BARRA_X1, VOLUMEN_Y, fill="white",
-                                 width=4, capstyle="round")
-perilla_img = circulo_suave(12, "white")
-perilla = canvas.create_image(BARRA_X1, VOLUMEN_Y, image=perilla_img)
+    boton_albumes = canvas.create_text(ANCHO - 24, VOLUMEN_Y, text="♫", fill="white",
+                                       font=(FUENTE_SIMBOLOS, 12))
+    clicable_con_color(boton_albumes, alternar_panel, "white", VERDE)
 
-#--- Boton del panel de albumes y boton de cerrar
-boton_albumes = canvas.create_text(ANCHO - 24, VOLUMEN_Y, text="♫", fill="white",
-                                   font=("Segoe UI Symbol", 12))
-canvas.tag_bind(boton_albumes, "<Button-1>", lambda e: alternar_panel())
-efecto_hover(boton_albumes, "white", VERDE)
+    boton_cerrar_todo = canvas.create_text(ANCHO - 18, 14, text="✕", fill=GRIS_BOTON,
+                                           font=(FUENTE, 9))
+    clicable_con_color(boton_cerrar_todo, cerrar_todo, GRIS_BOTON, "white")
 
-cerrar = canvas.create_text(ANCHO - 18, 14, text="✕", fill="#777", font=("Segoe UI", 9))
-canvas.tag_bind(cerrar, "<Button-1>", lambda e: cerrar_todo())
-efecto_hover(cerrar, "#777", "white")
+    boton_minimizar = canvas.create_text(ANCHO - 40, 13, text="—", fill=GRIS_BOTON,
+                                         font=(FUENTE, 9))
+    clicable_con_color(boton_minimizar, alternar, GRIS_BOTON, "white")
 
-minimizar = canvas.create_text(ANCHO - 40, 13, text="—", fill="#777", font=("Segoe UI", 9))
-canvas.tag_bind(minimizar, "<Button-1>", lambda e: alternar())
-efecto_hover(minimizar, "#777", "white")
+    globo_fondo = canvas.create_polygon(0, 0, 0, 0, smooth=True, fill="white", state="hidden",
+                                        tags="globo")
+    globo_texto = canvas.create_text(0, 0, text="", fill="#111", font=fuente_globo,
+                                     state="hidden", tags="globo")
 
-#--- Efectos del boton de play
-canvas.tag_bind("play", "<Button-1>", lambda e: accion_rapida("play"))
-canvas.tag_bind("play", "<Enter>", lambda e: hover_play(True))
-canvas.tag_bind("play", "<Leave>", lambda e: hover_play(False))
-cursor_mano("play")
+    canvas.bind("<Button-1>", click)
+    canvas.bind("<B1-Motion>", mover)
+    canvas.bind("<ButtonRelease-1>", soltar)
+    canvas.bind("<MouseWheel>", rueda)
+    canvas.bind("<Motion>", pasar_mouse, add="+")
+    canvas.bind("<Leave>", lambda e: ocultar_globo() if not arrastrando_volumen else None)
+    root.bind("<space>", lambda e: accion_rapida("play"))
 
-#--- Eventos del mouse y teclado
-canvas.bind("<Button-1>", click)
-canvas.bind("<B1-Motion>", mover)
-canvas.bind("<ButtonRelease-1>", soltar)
-canvas.bind("<MouseWheel>", rueda)
-canvas.bind("<Motion>", pasar_mouse, add="+")
-root.bind("<space>", lambda e: accion_rapida("play"))
+    var_avisos = tk.BooleanVar(value=config.get("avisos", True))
+    menu = tk.Menu(root, tearoff=0)
+    menu.add_checkbutton(label="Avisos de canción", variable=var_avisos,
+                         command=lambda: alternar_avisos(var_avisos.get()))
+    menu.add_command(label="Cambiar atajo…", command=abrir_config_atajo)
+    menu.add_command(label="Ocultar", command=alternar)
+    menu.add_separator()
+    menu.add_command(label="Cerrar", command=salir)
+    canvas.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
 
-#--- Menu de clic derecho
-var_avisos = tk.BooleanVar(value=config.get("avisos", True))
-menu = tk.Menu(root, tearoff=0)
-menu.add_checkbutton(label="Avisos de canción", variable=var_avisos,
-                     command=lambda: alternar_avisos(var_avisos.get()))
-menu.add_command(label="Cambiar atajo…", command=abrir_config_atajo)
-menu.add_command(label="Ocultar", command=alternar)
-menu.add_separator()
-menu.add_command(label="Cerrar", command=salir)
-canvas.bind("<Button-3>", lambda e: menu.tk_popup(e.x_root, e.y_root))
+    icono_bandeja = pystray.Icon(
+        "Sonando",
+        dibujar_logo(64, chico=True),
+        "Sonando",
+        pystray.Menu(
+            pystray.MenuItem("Mostrar / ocultar", lambda: eventos.put("alternar"), default=True),
+            pystray.MenuItem(lambda item: f"Descargar versión {nueva_version['version']}"
+                             if nueva_version else "Descargar versión nueva",
+                             lambda: abrir_descarga(), visible=lambda item: nueva_version is not None),
+            pystray.MenuItem("Avisos de canción", lambda: eventos.put("avisos"),
+                             checked=lambda item: config.get("avisos", True)),
+            pystray.MenuItem("Cambiar atajo…", lambda: eventos.put("config")),
+            pystray.Menu.SEPARATOR,
+            pystray.MenuItem("Cerrar widget", lambda: eventos.put("cerrar")),
+            pystray.MenuItem("Cerrar widget y la app de música",
+                             lambda: eventos.put("cerrar_todo")),
+        ),
+    )
 
-#--- Icono junto al reloj (sus acciones pasan por la fila de eventos)
-icono_bandeja = pystray.Icon(
-    "Sonando",
-    dibujar_logo(64, chico=True),
-    "Sonando",
-    pystray.Menu(
-        pystray.MenuItem("Mostrar / ocultar", lambda: eventos.put("alternar"), default=True),
-        pystray.MenuItem("Avisos de canción", lambda: eventos.put("avisos"),
-                         checked=lambda item: config.get("avisos", True)),
-        pystray.MenuItem("Cambiar atajo…", lambda: eventos.put("config")),
-        pystray.Menu.SEPARATOR,
-        pystray.MenuItem("Cerrar widget", lambda: eventos.put("cerrar")),
-        pystray.MenuItem("Cerrar widget y la app de música", lambda: eventos.put("cerrar_todo")),
-    ),
-)
+    atajo = Atajo()
+    if not atajo.registrar(config["mods"], config["vk"]):
+        config.update({k: CONFIG_DEFECTO[k] for k in ("mods", "vk", "texto")})
+        atajo.registrar(config["mods"], config["vk"])
 
-#--- Atajos de teclado (si el guardado esta ocupado, vuelve al de fabrica)
-atajo = Atajo()
-if not atajo.registrar(config["mods"], config["vk"]):
-    config.update({k: CONFIG_DEFECTO[k] for k in ("mods", "vk", "texto")})
-    atajo.registrar(config["mods"], config["vk"])
-
-#--- Primer dibujo y arranque de las vueltas periodicas
-preparar_titulo("Sin música")
-x, y = posicion_esquina()
-root.geometry(f"{ANCHO}x{ALTO}+{x}+{y + 24}")
-root.attributes("-alpha", 0.0)
-canvas.itemconfig(nota_item, state="normal")
-animando = True
-root.after(100, lambda: animar(root, x, y + 24, y, 0.0, 1.0, terminar_animacion))
-icono_bandeja.run_detached()
-revisar_eventos()
-actualizar()
-animar_progreso()
-mover_titulo()
-root.mainloop()
+    preparar_titulo("Sin música")
+    x, y = posicion_esquina()
+    root.geometry(f"{ANCHO}x{ALTO}+{x}+{y + DESLIZ_WIDGET}")
+    root.attributes("-alpha", 0.0)
+    canvas.itemconfig(nota_item, state="normal")
+    animando = True
+    root.after(100, aparecer, root, x, y, DESLIZ_WIDGET, terminar_animacion)
+    icono_bandeja.run_detached()
+    revisar_eventos()
+    actualizar()
+    root.after(5000, revisar_version)
+    animar_progreso()
+    animar_ecualizador()
+    mover_titulo()
+    root.mainloop()

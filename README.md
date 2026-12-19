@@ -124,3 +124,17 @@ El código está comentado en español y ordenado por secciones, para que cualqu
 - Todo se guarda en tu PC: el atajo, las opciones, la lista de álbumes y sus carátulas quedan en `%APPDATA%\Sonando`.
 
 Este proyecto no está afiliado a Spotify, YouTube ni Apple.
+
+## Capturas
+
+### El widget en el escritorio
+![Sonando en el escritorio](capturas/sonando_principal.gif)
+
+### Barra de progreso, volumen y repetir
+![Barra de progreso, volumen y botón de repetir](capturas/sonando_controles.gif)
+
+### Aviso de canción nueva
+![Aviso de canción nueva](capturas/sonando_aviso.gif)
+
+### Lista de álbumes y playlists
+![Lista de álbumes y playlists](capturas/sonando_albumes.gif)
